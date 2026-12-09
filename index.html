@@ -35,6 +35,9 @@
   html, body {
     width: 100%;
     min-height: 100vh;
+    overscroll-behavior-y: contain;
+    overscroll-behavior-x: none;
+    touch-action: manipulation;
     font-family: "PingFang TC", "Noto Sans TC", "Microsoft JhengHei", -apple-system, BlinkMacSystemFont, sans-serif;
     background: var(--bg);
     color: var(--text);
@@ -62,6 +65,36 @@
     align-items: center;
     gap: 12px;
     cursor: pointer;
+  }
+
+  body.exam-in-progress .brand {
+    cursor: default;
+  }
+
+  .exam-guard-toast {
+    position: fixed;
+    top: 84px;
+    left: 50%;
+    transform: translate(-50%, -14px);
+    z-index: 9999;
+    background: rgba(15, 23, 42, 0.94);
+    color: #fff;
+    padding: 12px 22px;
+    border-radius: 999px;
+    font-size: 1.15rem;
+    font-weight: 800;
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.28);
+    border: 2px solid #fbbf24;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.22s ease, transform 0.22s ease;
+    max-width: calc(100vw - 32px);
+    text-align: center;
+  }
+
+  .exam-guard-toast.show {
+    opacity: 1;
+    transform: translate(-50%, 0);
   }
 
   .brand-badge {
@@ -922,11 +955,11 @@
     <span class="brand-title">第七課～第十二課 課堂互動與線上測驗</span>
   </div>
   <div class="toolbar">
-    <button class="tool-btn" id="btn-home" onclick="goHome()" style="display:none;">🏠 回首頁</button>
-    <button class="tool-btn" onclick="adjustFontSize(-0.1)" title="縮小字體">A-</button>
-    <button class="tool-btn" onclick="adjustFontSize(0)" title="標準字體">標準</button>
-    <button class="tool-btn" onclick="adjustFontSize(0.12)" title="放大字體">A+</button>
-    <button class="tool-btn" onclick="toggleFullscreen()">⛶ 全螢幕</button>
+    <button type="button" class="tool-btn" id="btn-home" onclick="goHome()" style="display:none;">🏠 回首頁</button>
+    <button type="button" class="tool-btn" onclick="adjustFontSize(-0.1)" title="縮小字體">A-</button>
+    <button type="button" class="tool-btn" onclick="adjustFontSize(0)" title="標準字體">標準</button>
+    <button type="button" class="tool-btn" onclick="adjustFontSize(0.12)" title="放大字體">A+</button>
+    <button type="button" class="tool-btn" onclick="toggleFullscreen()">⛶ 全螢幕</button>
   </div>
 </header>
 
@@ -1097,6 +1130,7 @@
     </div>
   </section>
 </main>
+<div id="exam-guard-toast" class="exam-guard-toast" role="status" aria-live="polite"></div>
 
 <script>
 // ==================== 後端 Supabase 連線設定 ====================
@@ -2318,8 +2352,14 @@ const LESSONS = [
 
 const CIRCLED_NUMS = ["①", "②", "③", "④"];
 let currentLesson = null;
-let currentMode = "home"; // 'home' | 'projector' | 'exam'
+let currentMode = "home"; // 'home' | 'projector' | 'exam' | 'result' | 'retry'
 let fontScale = 1;
+let examHistoryGuardActive = false;
+let examToastTimer = null;
+
+function isInActiveTestMode() {
+  return currentMode === "exam" || currentMode === "retry";
+}
 
 // 注音直書排版（聲調使用 SVG 向量確保各種螢幕都清晰明顯）
 const ZHUYIN_TONE_SVG = {
@@ -2352,16 +2392,50 @@ function formatStemHTML(text) {
     .replace(/([ㄅ-ㄩ]+[ˊˇˋ˙]?)/g, (match) => renderZhuyinCluster(match));
 }
 
+function showExamGuardToast(msg) {
+  const el = document.getElementById("exam-guard-toast");
+  if (!el) return;
+  el.textContent = String(msg || "");
+  el.classList.add("show");
+  if (examToastTimer) clearTimeout(examToastTimer);
+  examToastTimer = setTimeout(() => {
+    el.classList.remove("show");
+    examToastTimer = null;
+  }, 3200);
+}
+
+function armExamHistoryGuard() {
+  if (typeof window === "undefined" || !window.history || typeof window.history.pushState !== "function") return;
+  if (!examHistoryGuardActive) {
+    try {
+      window.history.pushState({ chaoheExamGuard: true }, "", window.location.href);
+      examHistoryGuardActive = true;
+    } catch {}
+  }
+}
+
 // 換頁控制器
 function showView(viewId) {
   stopSpeech();
+  const inActiveTest = (viewId === "view-exam-test" || viewId === "view-exam-retry");
+  if (document && document.body && document.body.classList) {
+    document.body.classList.toggle("exam-in-progress", inActiveTest);
+  }
   document.querySelectorAll(".view-panel").forEach(p => p.classList.remove("active"));
   document.getElementById(viewId).classList.add("active");
-  document.getElementById("btn-home").style.display = (viewId === "view-home") ? "none" : "inline-flex";
+  document.getElementById("btn-home").style.display = (viewId === "view-home" || inActiveTest) ? "none" : "inline-flex";
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
-function goHome() {
+function goHome(force = false) {
+  if (!force && isInActiveTestMode()) {
+    const modeLabel = (currentMode === "retry") ? "錯題訂正還沒送出喔！" : "測驗還沒交卷喔！";
+    const ok = confirm(`${modeLabel}\n您目前的作答進度已自動暫存。\n\n確定要暫時離開回到首頁嗎？`);
+    if (!ok) return;
+    saveExamDraft();
+    clearActiveSessionPointer();
+  }
+  examHistoryGuardActive = false;
   stopSpeech();
   setSupportModeUI(false);
   currentLesson = null;
@@ -2718,7 +2792,36 @@ if (typeof window !== "undefined") {
   if ("speechSynthesis" in window) {
     window.speechSynthesis.onvoiceschanged = () => { getZhTwVoice(); };
   }
-  window.addEventListener("beforeunload", () => { stopSpeech(); });
+  window.addEventListener("beforeunload", (e) => {
+    stopSpeech();
+    if (isInActiveTestMode()) {
+      saveExamDraft();
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+  window.addEventListener("popstate", () => {
+    if (!isInActiveTestMode()) {
+      examHistoryGuardActive = false;
+      return;
+    }
+    try {
+      if (window.history && typeof window.history.pushState === "function") {
+        window.history.pushState({ chaoheExamGuard: true }, "", window.location.href);
+      }
+    } catch {}
+    showExamGuardToast("🛡️ 測驗進行中，已防止誤觸返回！請先完成並交卷。");
+  });
+  window.addEventListener("pagehide", () => {
+    if (isInActiveTestMode()) saveExamDraft();
+  });
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden" && isInActiveTestMode()) {
+        saveExamDraft();
+      }
+    });
+  }
 }
 
 function getSupportAudioElement() {
@@ -2960,6 +3063,227 @@ function clearDailyLocalRecord(examId, cls, seat) {
   try {
     localStorage.removeItem(getDailyStorageKey(examId, cls, seat));
   } catch {}
+}
+
+function getExamDraftKey(examId, cls, seat) {
+  return `exam_draft_${getTaipeiToday()}_${examId}_${cls}_${seat}`;
+}
+
+function getActiveSessionKey() {
+  return `exam_active_session_${getTaipeiToday()}`;
+}
+
+function sanitizeAnswerMap(rawMap, qs, allowedIndices = null) {
+  const clean = {};
+  if (!rawMap || typeof rawMap !== "object" || !Array.isArray(qs)) return clean;
+  const allowedSet = Array.isArray(allowedIndices) ? new Set(allowedIndices) : null;
+  Object.keys(rawMap).forEach((k) => {
+    const qIdx = Number(k);
+    if (!Number.isInteger(qIdx) || qIdx < 0 || qIdx >= qs.length) return;
+    if (allowedSet && !allowedSet.has(qIdx)) return;
+    const optIdx = rawMap[k];
+    const q = qs[qIdx];
+    if (Number.isInteger(optIdx) && q && Array.isArray(q.options) && optIdx >= 0 && optIdx < q.options.length) {
+      clean[qIdx] = optIdx;
+    }
+  });
+  return clean;
+}
+
+function saveExamDraft() {
+  if (!isInActiveTestMode() || !currentLesson || !currentStudent || !currentStudent.seat) return;
+  try {
+    const examId = currentLesson.examId || `${currentLesson.id}-chinese`;
+    const nowIso = new Date().toISOString();
+    const payload = {
+      lessonId: currentLesson.id,
+      examId,
+      class: currentStudent.class,
+      seat: currentStudent.seat,
+      mode: currentMode,
+      examQIndex,
+      examAnswers: { ...examAnswers },
+      retryAnswersMap: { ...retryAnswersMap },
+      updatedAt: nowIso
+    };
+    localStorage.setItem(getExamDraftKey(examId, currentStudent.class, currentStudent.seat), JSON.stringify(payload));
+    localStorage.setItem(getActiveSessionKey(), JSON.stringify({
+      lessonId: currentLesson.id,
+      examId,
+      class: currentStudent.class,
+      seat: currentStudent.seat,
+      mode: currentMode,
+      updatedAt: nowIso
+    }));
+  } catch (e) {
+    console.warn("暫存作答進度失敗:", e);
+  }
+}
+
+function loadExamDraft(examId, cls, seat) {
+  try {
+    const raw = localStorage.getItem(getExamDraftKey(examId, cls, seat));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return (parsed && typeof parsed === "object") ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearActiveSessionPointer() {
+  try {
+    localStorage.removeItem(getActiveSessionKey());
+  } catch {}
+}
+
+function clearExamDraft(examId, cls, seat) {
+  try {
+    localStorage.removeItem(getExamDraftKey(examId, cls, seat));
+    const activeRaw = localStorage.getItem(getActiveSessionKey());
+    if (activeRaw) {
+      const activePtr = JSON.parse(activeRaw);
+      if (
+        activePtr &&
+        activePtr.examId === examId &&
+        String(activePtr.class) === String(cls) &&
+        Number(activePtr.seat) === Number(seat)
+      ) {
+        localStorage.removeItem(getActiveSessionKey());
+      }
+    }
+  } catch {}
+}
+
+function cleanupOldExamDrafts() {
+  try {
+    const today = getTaipeiToday();
+    const draftPrefix = `exam_draft_${today}_`;
+    const activeKey = getActiveSessionKey();
+    const keysToRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k) continue;
+      if (k.startsWith("exam_draft_") && !k.startsWith(draftPrefix)) {
+        keysToRemove.push(k);
+      } else if (k.startsWith("exam_active_session_") && k !== activeKey) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
+  } catch {}
+}
+
+async function tryRestoreActiveSession() {
+  try {
+    const activeRaw = localStorage.getItem(getActiveSessionKey());
+    if (!activeRaw) return false;
+    const ptr = JSON.parse(activeRaw);
+    if (!ptr || !ptr.lessonId || !ptr.class || !ptr.seat) {
+      clearActiveSessionPointer();
+      return false;
+    }
+    const lesson = LESSONS.find(l => l.id === ptr.lessonId && l.ready);
+    if (!lesson) {
+      clearActiveSessionPointer();
+      return false;
+    }
+    const examId = ptr.examId || lesson.examId || `${lesson.id}-chinese`;
+    const cls = String(ptr.class);
+    const seat = parseInt(ptr.seat, 10);
+    if (!seat || seat <= 0) {
+      clearActiveSessionPointer();
+      return false;
+    }
+    const draft = loadExamDraft(examId, cls, seat);
+    if (!draft) {
+      clearActiveSessionPointer();
+      return false;
+    }
+
+    const [check] = await Promise.all([
+      checkStudentDailyStatus(examId, cls, seat),
+      loadSupportRoster()
+    ]);
+
+    // 若使用者在非同步查詢期間已手動進入其他畫面，不覆蓋使用者操作
+    if (currentMode !== "home") return false;
+    const loginView = document.getElementById("view-exam-login");
+    if (loginView && loginView.classList && loginView.classList.contains("active")) return false;
+
+    if (ptr.mode === "exam") {
+      if (check.status === "found") {
+        clearExamDraft(examId, cls, seat);
+        return false;
+      }
+      currentLesson = lesson;
+      currentStudent = { class: cls, seat };
+      currentSubmission = null;
+      retryAnswersMap = {};
+
+      const useSupport = isSupportStudent(cls, seat) && Array.isArray(lesson.supportQuestions) && lesson.supportQuestions.length > 0;
+      setSupportModeUI(useSupport);
+
+      const activeQs = getActiveQuestions(lesson, useSupport);
+      examAnswers = sanitizeAnswerMap(draft.examAnswers, activeQs);
+      const rawIdx = Number(draft.examQIndex);
+      examQIndex = (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < activeQs.length) ? rawIdx : 0;
+      currentMode = "exam";
+      saveExamDraft();
+      armExamHistoryGuard();
+
+      const num = seat < 10 ? `0${seat}` : `${seat}`;
+      document.getElementById("exam-badge-info").textContent = `${cls} 班 ${num} 號`;
+      document.getElementById("exam-test-lesson-title").textContent =
+        `${lesson.lessonNum}《${lesson.title}》測驗`;
+
+      renderExamStage();
+      showView("view-exam-test");
+      const answeredCount = Object.keys(examAnswers).length;
+      showExamGuardToast(`🔄 已自動恢復您剛才的測驗進度（已作答 ${answeredCount} / ${activeQs.length} 題）`);
+      return true;
+    }
+
+    if (ptr.mode === "retry") {
+      if (check.status === "found" && check.record && check.record.score < check.record.total && (check.record.retry_passed === null || check.record.retry_passed === undefined)) {
+        currentLesson = lesson;
+        currentStudent = { class: cls, seat };
+        currentSubmission = check.record;
+        const useSup = isSupportSubmission(currentSubmission, lesson);
+        setSupportModeUI(useSup);
+
+        const wrongIndices = getWrongQuestionIndices();
+        if (wrongIndices.length === 0) {
+          clearExamDraft(examId, cls, seat);
+          return false;
+        }
+        const qs = getActiveQuestions(lesson, useSup);
+        retryAnswersMap = sanitizeAnswerMap(draft.retryAnswersMap, qs, wrongIndices);
+        currentMode = "retry";
+        saveExamDraft();
+        armExamHistoryGuard();
+
+        const num = seat < 10 ? `0${seat}` : `${seat}`;
+        document.getElementById("retry-badge-info").textContent = `${cls} 班 ${num} 號`;
+        document.getElementById("retry-lesson-title").textContent =
+          `${lesson.lessonNum}《${lesson.title}》個人錯題訂正（答對即補回原卷分數）`;
+
+        renderRetryList();
+        showView("view-exam-retry");
+        const retryCnt = Object.keys(retryAnswersMap).length;
+        showExamGuardToast(`🔄 已自動恢復您剛才的錯題訂正（已重寫 ${retryCnt} / ${wrongIndices.length} 題）`);
+        return true;
+      }
+      clearExamDraft(examId, cls, seat);
+      return false;
+    }
+
+    clearActiveSessionPointer();
+    return false;
+  } catch (e) {
+    console.warn("自動恢復測驗進度失敗:", e);
+    return false;
+  }
 }
 
 function getExamTitleById(examId) {
@@ -3205,6 +3529,8 @@ async function startStudentExam(e) {
   currentStudent = { class: cls, seat: seat };
 
   if (check.status === "found") {
+    clearExamDraft(examId, cls, seat);
+    examHistoryGuardActive = false;
     currentSubmission = check.record;
     setSupportModeUI(isSupportSubmission(currentSubmission, currentLesson));
     examAnswers = {};
@@ -3227,11 +3553,26 @@ async function startStudentExam(e) {
   const useSupport = isSupportStudent(cls, seat) && Array.isArray(currentLesson.supportQuestions) && currentLesson.supportQuestions.length > 0;
   setSupportModeUI(useSupport);
 
+  const activeQs = getActiveQuestions(currentLesson, useSupport);
+  const draft = loadExamDraft(examId, cls, seat);
+  let restoredCount = 0;
+
   currentSubmission = null;
-  examQIndex = 0;
-  examAnswers = {};
   retryAnswersMap = {};
+
+  if (draft && draft.mode === "exam") {
+    examAnswers = sanitizeAnswerMap(draft.examAnswers, activeQs);
+    const rawIdx = Number(draft.examQIndex);
+    examQIndex = (Number.isInteger(rawIdx) && rawIdx >= 0 && rawIdx < activeQs.length) ? rawIdx : 0;
+    restoredCount = Object.keys(examAnswers).length;
+  } else {
+    examQIndex = 0;
+    examAnswers = {};
+  }
+
   currentMode = "exam";
+  saveExamDraft();
+  armExamHistoryGuard();
 
   const num = currentStudent.seat < 10 ? `0${currentStudent.seat}` : `${currentStudent.seat}`;
   document.getElementById("exam-badge-info").textContent = `${currentStudent.class} 班 ${num} 號`;
@@ -3240,6 +3581,9 @@ async function startStudentExam(e) {
 
   renderExamStage();
   showView("view-exam-test");
+  if (restoredCount > 0) {
+    showExamGuardToast(`🔄 已接續您剛才暫存的作答進度（已作答 ${restoredCount} / ${activeQs.length} 題）！`);
+  }
 }
 
 function renderExamStage() {
@@ -3311,6 +3655,7 @@ function selectExamOption(optIdx) {
   const q = qs[examQIndex];
   if (!q || optIdx < 0 || optIdx >= q.options.length) return;
   examAnswers[examQIndex] = optIdx;
+  saveExamDraft();
   renderExamStage();
 }
 
@@ -3318,6 +3663,7 @@ function prevExamQuestion() {
   if (examQIndex > 0) {
     stopSpeech();
     examQIndex--;
+    saveExamDraft();
     renderExamStage();
   }
 }
@@ -3326,6 +3672,7 @@ function nextExamQuestion() {
   if (examQIndex < qs.length - 1) {
     stopSpeech();
     examQIndex++;
+    saveExamDraft();
     renderExamStage();
   }
 }
@@ -3334,6 +3681,7 @@ function jumpExamQuestion(idx) {
   if (idx < 0 || idx >= qs.length) return;
   stopSpeech();
   examQIndex = idx;
+  saveExamDraft();
   renderExamStage();
 }
 
@@ -3412,6 +3760,8 @@ async function confirmSubmitExam() {
   submitBtn.textContent = "📝 檢查並交卷";
 
   if (duplicateBlocked) {
+    clearExamDraft(examId, currentStudent.class, currentStudent.seat);
+    examHistoryGuardActive = false;
     alert("您今天已經交過本次測驗的考卷了！每人每日限測驗一次，將為您載入今天的測驗結果。");
     const check = await checkStudentDailyStatus(examId, currentStudent.class, currentStudent.seat);
     if (check.status === "found") {
@@ -3421,6 +3771,7 @@ async function confirmSubmitExam() {
       (currentSubmission.answers || []).forEach((v, idx) => {
         if (v >= 1 && v <= 4) examAnswers[idx] = v - 1;
       });
+      currentMode = "result";
       renderExamResultView(true);
       showView("view-exam-result");
       return;
@@ -3442,6 +3793,8 @@ async function confirmSubmitExam() {
   };
 
   saveDailyLocalRecord(examId, currentStudent.class, currentStudent.seat, currentSubmission);
+  clearExamDraft(examId, currentStudent.class, currentStudent.seat);
+  examHistoryGuardActive = false;
 
   // 本機備份清單
   const localBackup = JSON.parse(localStorage.getItem("chinese_quiz_submissions") || "[]");
@@ -3560,8 +3913,19 @@ function startWrongQuestionRetry() {
   const wrongIndices = getWrongQuestionIndices();
   if (wrongIndices.length === 0) return;
 
-  retryAnswersMap = {};
+  const examId = currentLesson.examId || `${currentLesson.id}-chinese`;
+  const useSup = isSupportSubmission(currentSubmission, currentLesson);
+  const qs = getActiveQuestions(currentLesson, useSup);
+  const draft = loadExamDraft(examId, currentStudent.class, currentStudent.seat);
+
+  if (draft && draft.mode === "retry") {
+    retryAnswersMap = sanitizeAnswerMap(draft.retryAnswersMap, qs, wrongIndices);
+  } else {
+    retryAnswersMap = {};
+  }
   currentMode = "retry";
+  saveExamDraft();
+  armExamHistoryGuard();
 
   const num = currentStudent.seat < 10 ? `0${currentStudent.seat}` : `${currentStudent.seat}`;
   document.getElementById("retry-badge-info").textContent = `${currentStudent.class} 班 ${num} 號`;
@@ -3570,6 +3934,10 @@ function startWrongQuestionRetry() {
 
   renderRetryList();
   showView("view-exam-retry");
+  const restoredRetryCnt = Object.keys(retryAnswersMap).length;
+  if (restoredRetryCnt > 0) {
+    showExamGuardToast(`🔄 已接續您剛才的錯題訂正進度（已重寫 ${restoredRetryCnt} / ${wrongIndices.length} 題）！`);
+  }
 }
 
 function renderRetryList() {
@@ -3639,10 +4007,14 @@ function renderRetryList() {
 
 function selectRetryOption(qIdx, optIdx) {
   retryAnswersMap[qIdx] = optIdx;
+  saveExamDraft();
   renderRetryList();
 }
 
 function cancelRetryBackToResult() {
+  saveExamDraft();
+  clearActiveSessionPointer();
+  examHistoryGuardActive = false;
   stopSpeech();
   currentMode = "result";
   renderExamResultView(true);
@@ -3707,6 +4079,8 @@ async function submitWrongQuestionRetry() {
   currentSubmission._retry_synced = synced;
 
   saveDailyLocalRecord(examId, currentStudent.class, currentStudent.seat, currentSubmission);
+  clearExamDraft(examId, currentStudent.class, currentStudent.seat);
+  examHistoryGuardActive = false;
 
   if (!synced) {
     alert("注意：目前網路連線似乎不穩，您的錯題重做結果已先暫存在這台裝置，待網路恢復並重新開啟網頁時會自動傳送給老師！");
@@ -3834,11 +4208,21 @@ function adjustFontSize(delta) {
 }
 
 function toggleFullscreen() {
-  if (!document.fullscreenElement) {
-    document.documentElement.requestFullscreen().catch(() => {});
-  } else {
-    document.exitFullscreen().catch(() => {});
-  }
+  try {
+    const docEl = document.documentElement;
+    const fsEl = document.fullscreenElement || document.webkitFullscreenElement;
+    if (!fsEl) {
+      const req = docEl && (docEl.requestFullscreen || docEl.webkitRequestFullscreen);
+      if (typeof req === "function") {
+        Promise.resolve(req.call(docEl)).catch(() => {});
+      }
+    } else {
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      if (typeof exit === "function") {
+        Promise.resolve(exit.call(document)).catch(() => {});
+      }
+    }
+  } catch {}
 }
 
 // 課堂鍵盤快捷鍵
@@ -3867,8 +4251,10 @@ window.addEventListener("keydown", (e) => {
 // 初始化
 initSeatSelect();
 renderHome();
+cleanupOldExamDrafts();
 syncPendingLocalRetries();
 loadSupportRoster();
+tryRestoreActiveSession();
 </script>
 </body>
 </html>
